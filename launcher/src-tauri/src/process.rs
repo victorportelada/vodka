@@ -531,9 +531,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     child
         .env("LARP_RT", &launch.rt)
-        // 500 ms XMA lead (default 60): on a 6-core part the audio threads
-        // starve behind the translators during streaming bursts.
-        .env("LARP_AUDIO_BUFFER_MS", "500")
+        // 150 ms XMA lead (default 60): on a 6-core part the audio threads
+        // starve behind the translators during streaming bursts; 500 ms
+        // stopped the underruns but added perceptible latency.
+        .env("LARP_AUDIO_BUFFER_MS", "150")
         .env(
             "LARP_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
