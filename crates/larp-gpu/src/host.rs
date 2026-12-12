@@ -5913,7 +5913,11 @@ fn plan_card_order(runs: &[&HostList]) {
                 Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Arc::as_ptr(shadow) as usize),
                 &Step::HostRead(src, len, _) => item(3, src, len, 0, 0),
                 Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Arc::as_ptr(shadow) as usize),
-                Step::Run(_) => item(5, 0, 0, 0, 0),
+                // A step that may write title memory anywhere settles the
+                // submission whatever is planned: bail now instead of after
+                // building every item and the gpu-writes map (the plan is
+                // only written back at the end, so nothing is lost).
+                Step::Run(_) => return,
                 Step::Host(_) => continue,
             });
         }
@@ -5929,11 +5933,6 @@ fn plan_card_order(runs: &[&HostList]) {
     let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
         gpu_writes.get(&copy).is_some_and(|w| w.iter().any(|&(l, a, b)| l < before_list && a < to && from < b))
     };
-    // A step that may write title memory anywhere settles the submission
-    // whatever is planned.
-    if items.iter().any(|t| t.kind == 5) {
-        return;
-    }
     if fill_late() {
         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
