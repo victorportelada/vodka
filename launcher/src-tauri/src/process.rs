@@ -535,6 +535,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         // starve behind the translators during streaming bursts; 500 ms
         // stopped the underruns but added perceptible latency.
         .env("LARP_AUDIO_BUFFER_MS", "150")
+        // One host queue: measured +1-2 fps median on the 6-core test rig.
+        .env("LARP_ONE_QUEUE", "1")
         .env(
             "LARP_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
