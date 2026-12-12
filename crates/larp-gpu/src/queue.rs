@@ -607,7 +607,7 @@ fn drain_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.as_this(), value) {
+                        if !crate::host::late_signal(fence.as_this() as usize, value) {
                             crate::fence::set(fence.as_this(), value);
                         }
                     }
@@ -914,7 +914,7 @@ fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
-    if crate::host::late_signal(fence, value) {
+    if crate::host::late_signal(fence as usize, value) {
         return S_OK;
     }
     let _ = this;
