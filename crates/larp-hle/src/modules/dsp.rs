@@ -149,12 +149,14 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                     .spawn(move || {
                         crate::modules::placement::console_float_mode();
                         use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
                         };
-                        // Keep FFT convolution reverb at HIGHEST on all CPUs so
-                        // heavy render/thin threads never preempt audio DSP.
+                        // Keep FFT convolution reverb at TIME_CRITICAL on all
+                        // CPUs so heavy render/thin threads never preempt
+                        // audio DSP (same level as the XMA decoder; these
+                        // workers block on a channel between jobs).
                         // SAFETY: this thread's own pseudo handle.
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
                         while let Ok(job) = rx.recv() {
                             run(job);
                         }
