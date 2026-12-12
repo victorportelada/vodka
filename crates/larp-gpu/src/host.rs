@@ -11058,6 +11058,10 @@ impl Host {
         });
         let mut declared_back: Vec<Declared> = Vec::new();
         let mut declared_by: FastMap<usize, usize> = FastMap::default();
+        // GpuWrite ranges already declared by this submission (see
+        // `run_deferred`): submission-scoped, like `declared_back`.
+        let mut gpu_seen: FastSet<(usize, usize, usize, u64)> = FastSet::default();
+        let mut gpu_gen: FastMap<usize, u64> = FastMap::default();
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -11081,7 +11085,7 @@ impl Host {
                     settled += waited;
                 }
             }
-            list.run_deferred(&mut batch, &mut declared_back, &mut declared_by);
+            list.run_deferred(&mut batch, &mut declared_back, &mut declared_by, &mut gpu_seen, &mut gpu_gen);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -13620,6 +13624,8 @@ impl HostList {
         batch: &mut Batch,
         declared: &mut Vec<Declared>,
         by_shadow: &mut FastMap<usize, usize>,
+        gpu_seen: &mut FastSet<(usize, usize, usize, u64)>,
+        gpu_gen: &mut FastMap<usize, u64>,
     ) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
@@ -13654,6 +13660,16 @@ impl HostList {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         let planned_any = PLANNED.with(|p| !p.borrow().is_empty());
+        // GpuWrite steps for a range this submission already declared, with
+        // no refresh of that copy (or title-writing step) since, would only
+        // re-declare it: the declared-range collection dedups them, the
+        // batch has nothing of the copy's left to flush, and
+        // `Shadow::writing` finds the range already pending. UAV binds
+        // declare the same range at every use, so skip the repeats here,
+        // on the submitting thread. A refresh/exact of the copy bumps its
+        // generation (its pending refresh must flush again); a step that
+        // writes title memory clears both maps. The maps are the caller's
+        // submission-scoped ones (`gpu_seen`/`gpu_gen` parameters).
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -13673,12 +13689,24 @@ impl HostList {
             // Timed only where it is counted (the CPU's copies, fills and
             // steps of ours): most steps are refreshes and shader-write
             // declarations, 14,000 a frame, and a clock read each was part
-            // of a run's 2.3% of the submitting thread in the clock.
-            let started = matches!(step, Step::Copy(..) | Step::Fill(..) | Step::Run(_) | Step::Host(_) | Step::HostRead(..))
-                .then(std::time::Instant::now);
+            // of a run's 2.3% of the submitting thread in the clock. Small
+            // copies/fills are not timed either: their `PREPARING` time is
+            // an approximation (byte counts stay exact), and the clock read
+            // per step cost more than the steps it measured.
+            let started = match step {
+                Step::Copy(_, _, len, _) | Step::Fill(_, _, len, _) if *len >= 8192 => Some(std::time::Instant::now()),
+                Step::Run(_) | Step::Host(_) | Step::HostRead(..) => Some(std::time::Instant::now()),
+                _ => None,
+            };
             let since = || started.map_or(0, |s| s.elapsed().as_micros() as u64);
             let copied = match step {
                 &Step::Copy(dst, src, len, made) => {
+                    if !gpu_seen.is_empty() {
+                        gpu_seen.clear();
+                    }
+                    if !gpu_gen.is_empty() {
+                        gpu_gen.clear();
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -13732,6 +13760,7 @@ impl HostList {
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
                         batch.add(&shadow, src, len, Ask::sized(Who::Fill, len as u64));
+                        *gpu_gen.entry(std::sync::Arc::as_ptr(&shadow) as usize).or_insert(0) += 1;
                         self.mark_dirty(DIRTY_CARD_FILLS);
                         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).push((chunk, at, shadow, from, len as u64));
                         FILL_LATE[0].fetch_add(1, Ordering::Relaxed);
@@ -13795,6 +13824,7 @@ impl HostList {
                         }
                     }); }
                     batch.add(shadow, *address, *len, *ask);
+                    *gpu_gen.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert(0) += 1;
                     continue;
                 }
                 Step::Exact(shadow, address, len, ask) => {
@@ -13804,9 +13834,16 @@ impl HostList {
                         add(C::RefreshBytes, *len as u64);
                     }
                     batch.add_exact(shadow, *address, *len, *ask);
+                    *gpu_gen.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert(0) += 1;
                     continue;
                 }
                 Step::Run(work) | Step::Host(work) | Step::HostRead(_, _, work) => {
+                    if !gpu_seen.is_empty() {
+                        gpu_seen.clear();
+                    }
+                    if !gpu_gen.is_empty() {
+                        gpu_gen.clear();
+                    }
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
                     }
@@ -13826,6 +13863,11 @@ impl HostList {
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
+                    let at = std::sync::Arc::as_ptr(shadow) as usize;
+                    let generation = gpu_gen.get(&at).copied().unwrap_or(0);
+                    if !gpu_seen.insert((at, *address, *len, generation)) {
+                        continue;
+                    }
                     // Collect the declaration here, where the step is already
                     // being visited, instead of a second copies pass in
                     // `declared_writes` after the loop.
@@ -14046,6 +14088,13 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        // Nothing gathered: `index` is empty exactly when `refreshes` is
+        // (`entry`/`flush_one` keep them in step), so there is nothing to
+        // clear or ask ahead — and clearing a big-capacity map on every
+        // title-writing step was pure bucket memset.
+        if self.refreshes.is_empty() {
+            return;
+        }
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
