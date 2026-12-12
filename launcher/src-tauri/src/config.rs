@@ -301,10 +301,9 @@ impl Config {
                     config.launch.subrender_workers = clamped;
                     dirty = true;
                 }
-                if config.launch.rt != "hardware" {
-                    config.launch.rt = "hardware".into();
-                    dirty = true;
-                }
+                // The rt choice persists as saved ("hardware" or "off"):
+                // forcing hardware here silently overrode an explicit off
+                // on every launch.
                 if !SUPPORTED_LANGUAGES.contains(&config.language.as_str()) {
                     config.language = default_language();
                     dirty = true;
