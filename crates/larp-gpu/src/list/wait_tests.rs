@@ -23,9 +23,6 @@ const COMPUTE_KIND: u32 = D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32;
 const EQUAL: u32 = D3D12_COMPARISON_FUNC_EQUAL.0 as u32;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-// Both tests share the host's line of deferred signals.
-static QUEUE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 struct GuestObject(This);
 
 impl GuestObject {
