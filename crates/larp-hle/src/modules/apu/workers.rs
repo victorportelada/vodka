@@ -28,7 +28,10 @@ impl Pool {
     fn count(self, logical: usize) -> usize {
         match self {
             Self::Apu => (logical / 4).clamp(1, 4),
-            Self::Dsp => (logical / 8).clamp(1, 2),
+            // At least two: a single convolution worker showed an 11 ms
+            // queue wait under play load (captured-session timing), and
+            // idle workers block on their channel at no CPU cost.
+            Self::Dsp => (logical / 6).clamp(2, 3),
         }
     }
 }
