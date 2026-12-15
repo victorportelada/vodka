@@ -475,25 +475,44 @@ fn tuning() -> &'static Tuning {
     })
 }
 
-/// Requests time-critical priority and MMCSS Pro Audio for the calling thread.
-fn raise_for_audio() {
+/// Requests MMCSS Pro Audio and time-critical priority for the calling
+/// thread. MMCSS registration comes first: setting `TIME_CRITICAL` first
+/// leaves the thread in the real-time band and
+/// `AvSetMmThreadCharacteristicsW("Pro Audio")` then fails (observed
+/// `mmcss=false` in play-session logs while the GPU relay's either/or
+/// registration works). Returns whether the priority raise succeeded.
+pub(crate) fn raise_for_audio() -> bool {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
     };
 
-    // SAFETY: the pseudo-handle refers to the calling thread.
-    let critical = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
-    let mmcss = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW").is_some_and(|address| {
+    // Fallback chain: debloat/tweak tools commonly corrupt or empty the
+    // Audio/Pro Audio task registry values, and Windows then drops those
+    // tasks at boot (AvSetMmThreadCharacteristicsW fails with error 1550
+    // until the registry is repaired and the machine restarted). The Games
+    // task customarily survives and carries a high-priority profile.
+    let mmcss_task = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW").and_then(|address| {
         type SetCharacteristics = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
         // SAFETY: the resolved System32 export has this signature. The class
         // name is NUL-terminated and the registration lasts for this thread.
-        unsafe {
-            let set: SetCharacteristics = std::mem::transmute(address);
+        let set: SetCharacteristics = unsafe { std::mem::transmute(address) };
+        ["Pro Audio", "Audio", "Games"].into_iter().find(|task| {
+            let wide: Vec<u16> = task.encode_utf16().chain(std::iter::once(0)).collect();
             let mut index = 0;
-            !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
-        }
+            // SAFETY: `wide` is NUL-terminated UTF-16 and `index` is valid.
+            !unsafe { set(wide.as_ptr(), &mut index) }.is_null()
+        })
     });
-    tracing::info!(critical, mmcss, "XMA decoder thread priority");
+    let mmcss = mmcss_task.is_some();
+    if !mmcss {
+        // SAFETY: reads the calling thread's last-error code.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        tracing::warn!(error, "audio: MMCSS registration failed for Pro Audio/Audio/Games");
+    }
+    // SAFETY: the pseudo-handle refers to the calling thread.
+    let critical = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
+    tracing::info!(critical, mmcss, task = mmcss_task.unwrap_or("-"), "XMA decoder thread priority");
+    critical
 }
 
 type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);

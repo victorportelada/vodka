@@ -130,9 +130,6 @@ where
     J: Send + 'static,
     F: FnMut(J) + Send + 'static,
 {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
-    };
     (0..count)
         .map(|i| {
             let (tx, rx) = channel();
@@ -141,15 +138,12 @@ where
                 .name(format!("larp-{name}-{i}"))
                 .spawn(move || {
                     crate::modules::placement::console_float_mode();
-                    // TIME_CRITICAL (our 3e08ba7, formerly per-pool HIGHEST):
-                    // Opus/DSP workers block on a channel between jobs, so
-                    // the top level cannot spin, and heavy render/thin
-                    // threads must never preempt audio decoding (crackling).
-                    // SAFETY: this thread's own pseudo handle.
-                    let raised = unsafe {
-                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)
-                    };
-                    if raised == 0 && Config::get().timing {
+                    // MMCSS Pro Audio + TIME_CRITICAL via the shared audio
+                    // raise (MMCSS first; workers block on a channel between
+                    // jobs, so the top level cannot spin, and heavy
+                    // render/thin threads must never preempt audio decoding).
+                    let raised = crate::modules::audio::raise_for_audio();
+                    if !raised && Config::get().timing {
                         tracing::warn!(
                             pool = name,
                             worker = i,
