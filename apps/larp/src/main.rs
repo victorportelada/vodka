@@ -159,6 +159,9 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+        /// Write each container's DXIL part to `<DIR>/<program hash>.dxil`.
+        #[arg(long)]
+        dump: Option<PathBuf>,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -337,7 +340,8 @@ fn main() -> Result<()> {
             paths,
             verbose,
             disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
+            dump,
+        } => shader::run(paths, verbose || disasm, disasm, dump),
         Command::Translate {
             paths,
             digests,

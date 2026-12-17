@@ -74,7 +74,7 @@ struct Totals {
     files_with_shaders: usize,
 }
 
-pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
+pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, dump: Option<PathBuf>) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
     for root in &paths {
@@ -104,6 +104,31 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 };
                 found_here += 1;
                 t.containers += 1;
+                if let Some(dir) = &dump
+                    && let Some(part) = container.part(FourCC::DXIL)
+                {
+                    std::fs::create_dir_all(dir)?;
+                    let hash = larp_shader::emit::key::program_id(&bytes);
+                    std::fs::write(dir.join(format!("{hash:016x}.dxil")), part.data)?;
+                    let mut text = String::new();
+                    if let Ok(programs) = native_programs(part.data) {
+                        for n in &programs {
+                            text.push_str(&format!("; {:?} {} B wave64={}\n", n.stage, n.code.len(), n.wave64));
+                            match gfx10::decode(&n.code) {
+                                Ok(insts) => {
+                                    for i in &insts {
+                                        text.push_str(&format_instruction(i, n.wave64));
+                                        text.push('\n');
+                                    }
+                                }
+                                Err(e) => text.push_str(&format!("; decode failed: {e}\n")),
+                            }
+                        }
+                    }
+                    if !text.is_empty() {
+                        std::fs::write(dir.join(format!("{hash:016x}.asm")), text)?;
+                    }
+                }
                 let dxil = container.part(FourCC::DXIL);
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());
@@ -178,7 +203,12 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     None => "no parsable DXIL program".to_owned(),
                 } + &native;
                 if verbose {
-                    println!("{}{}: {line}", path.display(), source.label());
+                    println!(
+                        "{}{} hash {:016x}: {line}",
+                        path.display(),
+                        source.label(),
+                        larp_shader::emit::key::program_id(&bytes)
+                    );
                     for l in &listing {
                         println!("{l}");
                     }
