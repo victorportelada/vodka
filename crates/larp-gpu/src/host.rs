@@ -11718,10 +11718,8 @@ impl Host {
             }
             Some(waits)
         });
-        let mut declared_back: Vec<Declared> = Vec::new();
-        let mut declared_by: FastMap<usize, usize> = FastMap::default();
         // GpuWrite ranges already declared by this submission (see
-        // `run_deferred`): submission-scoped, like `declared_back`.
+        // `run_deferred`): submission-scoped.
         let mut gpu_seen: FastSet<(usize, usize, usize, u64)> = FastSet::default();
         let mut gpu_gen: FastMap<usize, u64> = FastMap::default();
         for (i, list) in runs.iter().enumerate() {
@@ -11747,7 +11745,7 @@ impl Host {
                     settled += waited;
                 }
             }
-            list.run_deferred(&mut batch, &mut declared_back, &mut declared_by, &mut gpu_seen, &mut gpu_gen);
+            list.run_deferred(&mut batch, &mut gpu_seen, &mut gpu_gen);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -14478,8 +14476,6 @@ impl HostList {
     fn run_deferred(
         &self,
         batch: &mut Batch,
-        declared: &mut Vec<Declared>,
-        by_shadow: &mut FastMap<usize, usize>,
         gpu_seen: &mut FastSet<(usize, usize, usize, u64)>,
         gpu_gen: &mut FastMap<usize, u64>,
     ) {
@@ -14722,16 +14718,6 @@ impl HostList {
                     if !gpu_seen.insert((at, *address, *len, generation)) {
                         continue;
                     }
-                    // Collect the declaration here, where the step is already
-                    // being visited, instead of a second copies pass in
-                    // `declared_writes` after the loop.
-                    push_declared_range(
-                        declared,
-                        by_shadow,
-                        std::sync::Arc::as_ptr(shadow) as usize,
-                        || shadow.clone(),
-                        (*address, *address + *len),
-                    );
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every

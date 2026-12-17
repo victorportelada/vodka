@@ -570,10 +570,10 @@ fn register_pro_audio() -> Option<ProAudio> {
         let handle = unsafe { set(wide.as_ptr(), &mut index) };
         (!handle.is_null()).then_some(handle)
     });
-    if handle.is_null() {
-        None
-    } else {
+    if let Some(handle) = handle {
         Some(ProAudio { handle, revert })
+    } else {
+        None
     }
 }
 
