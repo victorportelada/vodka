@@ -105,7 +105,7 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
 #[inline(always)]
-pub(crate) fn times() -> bool {
+pub fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if let Some(&on) = ON.get() {
         return on;
@@ -316,6 +316,12 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
+    // With the sums on, the phase the title recorded under is part of the
+    // name, so the report groups by phase as well as by what ran.
+    let name = match (times(), scope) {
+        (true, Some(scope)) => Cow::Owned(format!("{scope}: {name}")),
+        _ => name,
+    };
     m.marks.push(Mark { scope, name });
 }
 
