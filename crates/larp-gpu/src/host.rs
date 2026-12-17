@@ -8765,6 +8765,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut items = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -8793,19 +8794,22 @@ fn relay_worker() {
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
                 line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+                if n == line.line.len() {
+                    // Give the producers the relay's empty buffer instead of
+                    // copying every flight.
+                    std::mem::swap(&mut line.line, &mut items);
+                } else {
+                    items.extend(line.line.drain(..n));
+                }
+                line.in_hand.extend(items.iter().filter_map(|l| match l {
+                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+                    _ => None,
+                }));
+                break Ok(());
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(()) => host.relay_land(&mut items, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -11922,7 +11926,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: &mut Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -11985,7 +11989,7 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
-        for item in items {
+        for item in items.drain(..) {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -13090,6 +13094,10 @@ impl Host {
         let mut ends = SUBMIT_ENDS.take();
         ends.clear();
         let (fill_waits, has_plans) = PLANNED.with_borrow(replay_plans);
+        // GpuWrite ranges already declared by this submission (see
+        // `run_deferred`): submission-scoped.
+        let mut gpu_seen: FastSet<(usize, usize, usize, u64)> = FastSet::default();
+        let mut gpu_gen: FastMap<usize, u64> = FastMap::default();
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -13118,7 +13126,7 @@ impl Host {
             if !unique && matches!(*list.close_state(), closing::State::Closing(_)) {
                 list.finish_pending_close();
             }
-            list.run_deferred(&mut batch, has_plans);
+            list.run_deferred(&mut batch, has_plans, &mut gpu_seen, &mut gpu_gen);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -15920,7 +15928,13 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch, has_plans: bool) {
+    fn run_deferred(
+        &self,
+        batch: &mut Batch,
+        has_plans: bool,
+        gpu_seen: &mut FastSet<(usize, usize, usize, u64)>,
+        gpu_gen: &mut FastMap<usize, u64>,
+    ) {
         #[cfg(debug_assertions)]
         let planned_len = PLANNED.with_borrow(FastMap::len);
         let mut copies = CopyRuns::default();
@@ -15979,6 +15993,12 @@ impl HostList {
             };
             match step {
                 &Step::Copy(dst, src, len, made) => {
+                    if !gpu_seen.is_empty() {
+                        gpu_seen.clear();
+                    }
+                    if !gpu_gen.is_empty() {
+                        gpu_gen.clear();
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -16034,6 +16054,7 @@ impl HostList {
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
                         batch.add(&shadow, src, len, Ask::sized(Who::Fill, len as u64));
+                        *gpu_gen.entry(std::sync::Arc::as_ptr(&shadow) as usize).or_insert(0) += 1;
                         self.mark_dirty(DIRTY_CARD_FILLS);
                         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).push((chunk, at, shadow, from, len as u64));
                         FILL_LATE[0].fetch_add(1, Ordering::Relaxed);
@@ -16109,6 +16130,7 @@ impl HostList {
                         });
                     }
                     batch.add(shadow, *address, *len, *ask);
+                    *gpu_gen.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert(0) += 1;
                     continue;
                 }
                 Step::Exact(shadow, address, len, ask) => {
@@ -16118,9 +16140,16 @@ impl HostList {
                         add(C::RefreshBytes, *len as u64);
                     }
                     batch.add_exact(shadow, *address, *len, *ask);
+                    *gpu_gen.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert(0) += 1;
                     continue;
                 }
                 Step::Run(work) | Step::Host(work) | Step::HostRead(_, _, work) => {
+                    if !gpu_seen.is_empty() {
+                        gpu_seen.clear();
+                    }
+                    if !gpu_gen.is_empty() {
+                        gpu_gen.clear();
+                    }
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
                     if matches!(step, Step::Run(_)) {
@@ -16142,6 +16171,11 @@ impl HostList {
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
+                    let at = std::sync::Arc::as_ptr(shadow) as usize;
+                    let generation = gpu_gen.get(&at).copied().unwrap_or(0);
+                    if !gpu_seen.insert((at, *address, *len, generation)) {
+                        continue;
+                    }
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every
@@ -16357,6 +16391,13 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        // Nothing gathered: `index` is empty exactly when `refreshes` is
+        // (`entry`/`flush_one` keep them in step), so there is nothing to
+        // clear or ask ahead, and clearing a big-capacity map on every
+        // title-writing step was pure bucket memset.
+        if self.refreshes.is_empty() {
+            return;
+        }
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.reuse();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
